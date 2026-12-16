@@ -1,0 +1,318 @@
+name: Build firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Upstream branch, tag or full commit SHA
+        default: next
+      force:
+        description: Build even if a release for this upstream commit exists
+        type: boolean
+        default: false
+      release:
+        description: Publish the image as a GitHub release (off for test runs)
+        type: boolean
+        default: true
+  schedule:
+    # Weekly, Monday 03:00 Asia/Shanghai; the build only runs when upstream has a commit we have not released.
+    - cron: "0 19 * * 0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/fxfall/ZWRT.git
+  UPSTREAM_REF: ${{ inputs.ref || 'next' }}
+  DEVICE: zte_g7615av5
+  ZTEONU_REPO: Septrum101/zteOnu
+  # feat: Add V3/2026 protocol support for newer ZTE firmware (#21)
+  ZTEONU_SHA: 84ff7b43d3b73b230e811d86ed360c229f422db4
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      build: ${{ steps.resolve.outputs.build }}
+    steps:
+      - name: Resolve upstream commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          if [[ "$UPSTREAM_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            sha=$UPSTREAM_REF
+          else
+            sha=$(git ls-remote "$UPSTREAM" "refs/heads/$UPSTREAM_REF" "refs/tags/$UPSTREAM_REF" | head -n1 | cut -f1)
+          fi
+          [ -n "$sha" ] || { echo "::error::cannot resolve $UPSTREAM_REF"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          released=$(gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' | grep -c -- "-${sha:0:10}-" || true)
+          if [ "$released" -gt 0 ] && [ "$FORCE" != "true" ]; then
+            echo "upstream ${sha:0:10} is already released, skipping" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  firmware:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      SHA: ${{ needs.check.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
+          sudo docker image prune -af >/dev/null
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gcc-multilib g++-multilib gawk gettext git \
+            libncurses-dev libssl-dev libelf-dev zlib1g-dev libglib2.0-dev \
+            python3 python3-setuptools python3-pyelftools python3-ply python3-docutils \
+            rsync swig unzip zstd file wget curl xxd device-tree-compiler squashfs-tools \
+            ccache cpio patch quilt subversion libtool autoconf automake autopoint lld llvm
+
+      # Upstream rewrites history, so a commit can drop off every branch; fetch it by SHA.
+      - name: Fetch upstream source
+        run: |
+          set -euo pipefail
+          git init -q src
+          git -C src fetch -q --depth 1 "$UPSTREAM" "$SHA"
+          git -C src checkout -q --detach FETCH_HEAD
+          [ "$(git -C src rev-parse HEAD)" = "$SHA" ] || { echo "::error::fetched the wrong commit"; exit 1; }
+          git -C src log -1 --format='upstream: %H %cs %s'
+
+      - name: Update feeds
+        working-directory: src
+        run: |
+          set -euo pipefail
+          [ ! -e feeds.conf ] || { echo "::error::feeds.conf would override the pinned feeds"; exit 1; }
+          cat feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure
+        run: |
+          bash scripts/make-config.sh src "$DEVICE" config/packages.txt
+          cp src/.config config.final
+
+      - name: Source tree matches upstream
+        working-directory: src
+        run: |
+          set -euo pipefail
+          dirty=$(git status --porcelain --untracked-files=all)
+          if [ -n "$dirty" ]; then
+            echo "::error::the source tree differs from upstream ${SHA:0:10}:"
+            echo "$dirty"
+            exit 1
+          fi
+
+      - name: Toolchain cache key
+        id: toolchain
+        run: |
+          set -euo pipefail
+          trees=$(git -C src rev-parse HEAD:tools HEAD:toolchain HEAD:include HEAD:target/linux/zte/Makefile)
+          options=$(grep -E '^CONFIG_(GCC_|BINUTILS_|LIBC|MUSL|GLIBC|GDB|EXTERNAL_TOOLCHAIN|TOOLCHAIN|TARGET_ARCH_PACKAGES|TARGET_BOARD|TARGET_SUBTARGET|TARGET_OPTIMIZATION|TARGET_SUFFIX|CPU_TYPE|ARCH=|SSP_|KERNEL_GIT|LINUX_)' src/.config | sort)
+          digest=$(printf '%s\n%s\n' "$trees" "$options" | sha256sum | cut -c1-16)
+          echo "key=toolchain-${ImageOS}-${digest}" >> "$GITHUB_OUTPUT"
+
+      # Exact key only: a toolchain from other sources would be reused unchecked.
+      - name: Restore toolchain
+        id: toolchain-cache
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.toolchain.outputs.key }}
+          path: |
+            src/staging_dir/host
+            src/staging_dir/toolchain-*
+
+      - name: Download sources
+        working-directory: src
+        run: make download -j8 || make download -j1 V=s
+
+      - name: Build toolchain
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        working-directory: src
+        run: make tools/install toolchain/install -j"$(nproc)" || make tools/install toolchain/install -j1 V=s
+
+      - name: Save toolchain
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.toolchain.outputs.key }}
+          path: |
+            src/staging_dir/host
+            src/staging_dir/toolchain-*
+
+      # Only staging_dir is cached, so make would rebuild every tool from an empty build_dir;
+      # drop the tools and toolchain prerequisites from the top-level Makefile instead.
+      - name: Reuse cached toolchain
+        if: steps.toolchain-cache.outputs.cache-hit == 'true'
+        working-directory: src
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2016
+          sed -i 's/ $(tool.*\/stamp-compile)//' Makefile
+          # shellcheck disable=SC2016
+          if grep -nF -e ' $(tools/stamp-compile)' -e ' $(toolchain/stamp-compile)' Makefile; then
+            echo "::error::upstream Makefile changed; the cached toolchain would be rebuilt or skipped wrongly"
+            exit 1
+          fi
+          du -sh staging_dir/host staging_dir/toolchain-*
+
+      - name: Build
+        working-directory: src
+        run: make -j"$(nproc)" || make -j1 V=s
+
+      - name: Verify image
+        run: |
+          set -euo pipefail
+          out=src/bin/targets/zte/zx279133
+          ls -lh "$out"
+          bash scripts/verify-image.sh "$out" "$DEVICE" config/packages.txt | tee verify.txt
+
+      - name: Stage firmware
+        run: |
+          set -euo pipefail
+          out=src/bin/targets/zte/zx279133
+          mkdir dist
+          cp "$out"/*-"$DEVICE"-squashfs-sysupgrade.bin "$out"/*-"$DEVICE"-initramfs*.itb dist/
+          cp "$out"/*.manifest dist/ 2>/dev/null || true
+          cp config.final dist/config.buildinfo
+          {
+            echo "upstream: fxfall/ZWRT@${SHA}"
+            echo "toolchain: ${{ steps.toolchain-cache.outputs.cache-hit == 'true' && 'restored from cache' || 'built from source' }} (${{ steps.toolchain.outputs.key }})"
+            cat verify.txt
+          } > dist/firmware.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error
+
+  tools:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build mtd_flash for the ONU (static aarch64)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          mkdir -p dist
+          aarch64-linux-gnu-gcc -static -O2 -Wall -o dist/mtd_flash_aarch64 tools/mtd_flash.c
+          aarch64-linux-gnu-strip dist/mtd_flash_aarch64
+          file dist/mtd_flash_aarch64
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.ZTEONU_REPO }}
+          ref: ${{ env.ZTEONU_SHA }}
+          path: zteonu
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: zteonu/go.mod
+          cache: false
+
+      - name: Build zteOnu
+        working-directory: zteonu
+        run: |
+          set -euo pipefail
+          for target in windows/amd64 darwin/arm64 linux/amd64; do
+            os=${target%/*} arch=${target#*/}
+            ext=$([ "$os" = windows ] && echo .exe || true)
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+              -ldflags "-X github.com/septrum101/zteOnu/version.version=0.1.3-${ZTEONU_SHA:0:8}" \
+              -o "../dist/zteOnu-${os}-${arch}${ext}" .
+          done
+          go version -m ../dist/zteOnu-linux-amd64 | grep -E 'vcs.revision|vcs.modified'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    needs: [check, firmware, tools]
+    runs-on: ubuntu-24.04
+    env:
+      SHA: ${{ needs.check.outputs.sha }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Notes and checksums
+        id: stage
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -- * > sha256sums)
+          echo "tag=$(date -u +%Y.%m.%d)-${SHA:0:10}-run${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## ZTE ZXHN G7615AV5 (${DEVICE})"
+            echo
+            echo "Firmware: [fxfall/ZWRT@${SHA:0:10}](https://github.com/fxfall/ZWRT/commit/${SHA}), upstream's own package set"
+            echo
+            echo "Tools: \`mtd_flash_aarch64\` from \`tools/mtd_flash.c\` in this repo; \`zteOnu-*\` from [${ZTEONU_REPO}@${ZTEONU_SHA:0:12}](https://github.com/${ZTEONU_REPO}/tree/${ZTEONU_SHA}) (AGPL-3.0, source at that link)"
+            echo
+            echo '```'
+            cat dist/firmware.txt
+            echo
+            cat dist/sha256sums
+            echo '```'
+          } | tee notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish release
+        if: github.event_name != 'workflow_dispatch' || inputs.release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.stage.outputs.tag }}
+        run: |
+          gh release create "$TAG" dist/* \
+            -R "$GITHUB_REPOSITORY" \
+            --title "G7615AV5 ${TAG}" \
+            --notes-file notes.md \
+            --target "$GITHUB_SHA"
+
+  # Scheduled workflows are disabled after 60 days without a commit, so every run commits.
+  record-last-run:
+    needs: [check, firmware, tools, release]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record the run in README.md
+        env:
+          LINE: >-
+            Last run: firmware ${{ needs.firmware.result }}, release ${{ needs.release.result }},
+            upstream ${{ needs.check.outputs.sha || 'unresolved' }},
+            [run #${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+            (${{ github.event_name }})
+        run: bash scripts/record-last-run.sh
