@@ -1,0 +1,46 @@
+# Packages the full edition adds on top of upstream's zte_g7615av5 defaults, one per line.
+# Each becomes CONFIG_PACKAGE_<name>=y, must survive `make defconfig` and is checked in the image.
+# Only the feeds upstream pins in feeds.conf.default: nothing from iStore, linkease or jjm2473.
+
+# ZWRT's own apps
+luci-app-zte-iptv
+luci-i18n-zte-iptv-zh-cn
+luci-app-zte-audit
+luci-app-prism
+luci-app-flowproxy
+luci-app-lumen
+
+# Router services
+luci-app-ttyd
+luci-i18n-ttyd-zh-cn
+luci-app-ddns
+luci-i18n-ddns-zh-cn
+ddns-scripts-services
+luci-app-upnp
+luci-i18n-upnp-zh-cn
+luci-app-wol
+luci-i18n-wol-zh-cn
+luci-app-usteer
+luci-i18n-usteer-zh-cn
+
+# USB storage and sharing
+kmod-usb-storage-extras
+kmod-fs-ext4
+kmod-fs-exfat
+kmod-fs-ntfs3
+kmod-fs-vfat
+automount
+ntfs3-mount
+luci-app-samba4
+luci-i18n-samba4-zh-cn
+autosamba
+
+# Memory and tools
+zram-swap
+ss
+htop
+iperf3
+curl
+nano
+lsblk
+blkid

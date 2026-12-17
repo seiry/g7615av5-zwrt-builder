@@ -108,10 +108,14 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      # Full first, so a package that kconfig drops fails the run before the long lite build.
       - name: Configure
         run: |
-          bash scripts/make-config.sh src "$DEVICE" config/packages.txt
-          cp src/.config config.final
+          set -euo pipefail
+          bash scripts/make-config.sh src "$DEVICE" full config/full.txt
+          cp src/.config config-full.buildinfo
+          bash scripts/make-config.sh src "$DEVICE" lite
+          cp src/.config config-lite.buildinfo
 
       - name: Source tree matches upstream
         working-directory: src
@@ -177,29 +181,53 @@ jobs:
           fi
           du -sh staging_dir/host staging_dir/toolchain-*
 
-      - name: Build
+      - name: Build lite
         working-directory: src
         run: make -j"$(nproc)" || make -j1 V=s
 
-      - name: Verify image
+      - name: Verify and stage lite
         run: |
           set -euo pipefail
           out=src/bin/targets/zte/zx279133
           ls -lh "$out"
-          bash scripts/verify-image.sh "$out" "$DEVICE" config/packages.txt | tee verify.txt
+          bash scripts/verify-image.sh "$out" "$DEVICE" lite | tee verify-lite.txt
+          bash scripts/stage-edition.sh "$out" "$DEVICE" lite dist
 
-      - name: Stage firmware
+      # Same tree and toolchain: only the added packages compile, then the image is packed again.
+      - name: Configure full
+        run: |
+          set -euo pipefail
+          bash scripts/make-config.sh src "$DEVICE" full config/full.txt
+          cmp -s src/.config config-full.buildinfo || { echo "::error::full .config differs from the first pass"; exit 1; }
+          rm -f src/bin/targets/zte/zx279133/*-"$DEVICE"-*
+
+      - name: Download full sources
+        working-directory: src
+        run: make download -j8 || make download -j1 V=s
+
+      # Kernel options that the added kmods switch on may prompt; take their defaults.
+      - name: Build full
+        working-directory: src
+        run: |
+          set +o pipefail
+          yes "" | make target/linux/compile -j"$(nproc)" || make target/linux/compile -j1 V=s < /dev/null
+          make -j"$(nproc)" < /dev/null || make -j1 V=s < /dev/null
+
+      - name: Verify and stage full
         run: |
           set -euo pipefail
           out=src/bin/targets/zte/zx279133
-          mkdir dist
-          cp "$out"/*-"$DEVICE"-squashfs-sysupgrade.bin "$out"/*-"$DEVICE"-initramfs*.itb dist/
-          cp "$out"/*.manifest dist/ 2>/dev/null || true
-          cp config.final dist/config.buildinfo
+          ls -lh "$out"
+          bash scripts/verify-image.sh "$out" "$DEVICE" full config/full.txt | tee verify-full.txt
+          bash scripts/stage-edition.sh "$out" "$DEVICE" full dist
+          cp config-lite.buildinfo config-full.buildinfo dist/
           {
             echo "upstream: fxfall/ZWRT@${SHA}"
             echo "toolchain: ${{ steps.toolchain-cache.outputs.cache-hit == 'true' && 'restored from cache' || 'built from source' }} (${{ steps.toolchain.outputs.key }})"
-            cat verify.txt
+            echo
+            cat verify-lite.txt
+            echo
+            cat verify-full.txt
           } > dist/firmware.txt
 
       - uses: actions/upload-artifact@v4
@@ -277,7 +305,10 @@ jobs:
           {
             echo "## ZTE ZXHN G7615AV5 (${DEVICE})"
             echo
-            echo "Firmware: [fxfall/ZWRT@${SHA:0:10}](https://github.com/fxfall/ZWRT/commit/${SHA}), upstream's own package set"
+            echo "Firmware: [fxfall/ZWRT@${SHA:0:10}](https://github.com/fxfall/ZWRT/commit/${SHA})"
+            echo
+            echo "- \`lite-*\`: upstream's own package set, plus the initramfs the first flash boots"
+            echo "- \`full-*\`: the same plus [\`config/full.txt\`](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/config/full.txt), from upstream's pinned feeds only"
             echo
             echo "Tools: \`mtd_flash_aarch64\` from \`tools/mtd_flash.c\` in this repo; \`zteOnu-*\` from [${ZTEONU_REPO}@${ZTEONU_SHA:0:12}](https://github.com/${ZTEONU_REPO}/tree/${ZTEONU_SHA}) (AGPL-3.0, source at that link)"
             echo
