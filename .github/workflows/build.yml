@@ -288,6 +288,10 @@ jobs:
   release:
     needs: [check, firmware, tools]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     env:
       SHA: ${{ needs.check.outputs.sha }}
     steps:
@@ -318,6 +322,12 @@ jobs:
             cat dist/sha256sums
             echo '```'
           } | tee notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest build provenance
+        if: github.event_name != 'workflow_dispatch' || inputs.release
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/*
 
       - name: Publish release
         if: github.event_name != 'workflow_dispatch' || inputs.release

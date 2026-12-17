@@ -110,3 +110,18 @@ recovery. `verify-image.sh` also enforces the script's 20 MiB limit on the initr
 | `scripts/stage-edition.sh` | Copies one edition's images into the release as `<edition>-<name>`. |
 | `scripts/record-last-run.sh` | Rewrites the last-run line above. |
 | `tools/mtd_flash.c` | The NAND writer the toolkit runs on the ONU during the first flash. |
+
+## Verifying a download
+
+Releases are immutable: once published, a release's tag and files can no longer be changed or
+deleted ([immutable releases](https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases),
+on for releases published from 2026-12-17). Every file a run publishes is also signed with this
+workflow's identity through
+[artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations)
+(Sigstore, public transparency log), so a download can be traced to the run that built it:
+
+```sh
+gh attestation verify <file> -R seiry/g7615av5-zwrt-builder          # built by this repo's workflow
+gh release verify <tag> -R seiry/g7615av5-zwrt-builder               # the release is immutable and attested
+gh release verify-asset <tag> <file> -R seiry/g7615av5-zwrt-builder  # the file belongs to that release
+```
