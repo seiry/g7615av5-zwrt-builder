@@ -20,7 +20,7 @@ Every run, including the weekly ones that skip the build, rewrites the line belo
 That commit is what keeps GitHub from disabling the schedule after 60 days without activity.
 
 <!-- last-run -->
-Last run: firmware success, release success, upstream aae414d590e26b1a2392dc7334a0c8bc7e092f29, [run #3](https://github.com/seiry/g7615av5-zwrt-builder/actions/runs/50054996938) (workflow_dispatch) at 2026-12-17 13:37 UTC
+Last run: firmware success, release success, upstream c0cdf5d6f45991964059ae3d910a33ab8f0dc517, [run #4](https://github.com/seiry/g7615av5-zwrt-builder/actions/runs/50686404009) (schedule) at 2026-12-21 00:04 UTC
 <!-- /last-run -->
 
 ## What is built
